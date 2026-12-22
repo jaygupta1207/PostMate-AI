@@ -9,7 +9,7 @@ from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 
 
-# Load .env directly from project folder
+# Project configuration
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ENV_FILE = os.path.join(BASE_DIR, ".env")
 
@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 
 def get_buffer_config():
-    """Read Buffer credentials from the project .env file."""
+    """Read Buffer credentials."""
 
     load_dotenv(dotenv_path=ENV_FILE)
 
@@ -60,10 +60,7 @@ def upload_buffer_image(
     api_key, _, organization_id, error = get_buffer_config()
 
     if error:
-        return {
-            "success": False,
-            "message": error
-        }
+        return {"success": False, "message": error}
 
     if not image_bytes:
         return {
@@ -136,10 +133,10 @@ def upload_buffer_image(
         if not asset_id:
             return {
                 "success": False,
-                "message": "Buffer response mein image asset ID nahi mili."
+                "message": "Buffer image asset ID nahi mili."
             }
 
-        logger.info("Buffer image uploaded successfully.")
+        logger.info("Image uploaded successfully.")
 
         return {
             "success": True,
@@ -148,10 +145,7 @@ def upload_buffer_image(
         }
 
     except httpx.HTTPStatusError as e:
-        logger.error(
-            "Buffer upload HTTP error: %s",
-            e.response.text
-        )
+        logger.error("Buffer upload error: %s", e.response.text)
 
         return {
             "success": False,
@@ -162,7 +156,7 @@ def upload_buffer_image(
         }
 
     except Exception as e:
-        logger.exception("Buffer image upload error")
+        logger.exception("Image upload error")
 
         return {
             "success": False,
@@ -172,7 +166,7 @@ def upload_buffer_image(
 
 def send_buffer_request(query):
 
-    api_key, channel_id, _, error = get_buffer_config()
+    api_key, _, _, error = get_buffer_config()
 
     if error:
         return {
@@ -187,9 +181,7 @@ def send_buffer_request(query):
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json"
             },
-            json={
-                "query": query
-            },
+            json={"query": query},
             timeout=30
         )
 
@@ -204,7 +196,6 @@ def send_buffer_request(query):
             }
 
         data = result.get("data", {}).get("createPost", {})
-
         post = data.get("post")
 
         if post:
@@ -223,10 +214,7 @@ def send_buffer_request(query):
         }
 
     except httpx.HTTPStatusError as e:
-        logger.error(
-            "Buffer API HTTP error: %s",
-            e.response.text
-        )
+        logger.error("Buffer API error: %s", e.response.text)
 
         return {
             "success": False,
@@ -344,13 +332,11 @@ def create_linkedin_draft(
     if not image_result.get("success"):
         return image_result
 
-    asset_id = image_result.get("asset_id")
-
     query = create_post_query(
         post_text=post_text,
         channel_id=channel_id,
         mode="addToQueue",
-        asset_id=asset_id
+        asset_id=image_result.get("asset_id")
     )
 
     return send_buffer_request(query)
@@ -401,14 +387,12 @@ def create_linkedin_scheduled_post(
         if not image_result.get("success"):
             return image_result
 
-        asset_id = image_result.get("asset_id")
-
         query = create_post_query(
             post_text=post_text,
             channel_id=channel_id,
             mode="customScheduled",
             due_at=due_at,
-            asset_id=asset_id
+            asset_id=image_result.get("asset_id")
         )
 
         result = send_buffer_request(query)
@@ -432,6 +416,58 @@ def create_linkedin_scheduled_post(
 
     except Exception as e:
         logger.exception("Scheduling error")
+
+        return {
+            "success": False,
+            "message": str(e)
+        }
+
+
+def create_linkedin_publish_now(
+    post_text,
+    image_bytes=None,
+    mime_type="image/jpeg",
+    filename=None
+):
+    """Submit a LinkedIn post to Buffer for immediate publishing."""
+
+    try:
+        _, channel_id, _, error = get_buffer_config()
+
+        if error:
+            return {
+                "success": False,
+                "message": error
+            }
+
+        image_result = prepare_image_asset(
+            image_bytes,
+            mime_type,
+            filename
+        )
+
+        if not image_result.get("success"):
+            return image_result
+
+        query = create_post_query(
+            post_text=post_text,
+            channel_id=channel_id,
+            mode="shareNow",
+            asset_id=image_result.get("asset_id")
+        )
+
+        result = send_buffer_request(query)
+
+        if result.get("success"):
+            result["message"] = (
+                "Buffer ne post ko immediate publishing ke liye "
+                "accept kar liya hai. LinkedIn par status check karo."
+            )
+
+        return result
+
+    except Exception as e:
+        logger.exception("Immediate publishing error")
 
         return {
             "success": False,

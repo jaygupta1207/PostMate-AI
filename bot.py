@@ -5,8 +5,8 @@ import logging
 
 from dotenv import load_dotenv
 
-# Load environment variables
-load_dotenv()
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(BASE_DIR, ".env"))
 
 from telegram import (
     Update,
@@ -29,7 +29,8 @@ from ai_writer import generate_linkedin_post
 
 from linkedin import (
     create_linkedin_draft,
-    create_linkedin_scheduled_post
+    create_linkedin_scheduled_post,
+    create_linkedin_publish_now
 )
 
 from routine import (
@@ -70,10 +71,17 @@ def clear_pending_post(context):
 
 
 def get_approval_keyboard():
+
     keyboard = [
         [
             InlineKeyboardButton(
-                "✅ Approve",
+                "🚀 Publish Now",
+                callback_data="publish_now"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "✅ Approve (Save Draft)",
                 callback_data="approve"
             ),
             InlineKeyboardButton(
@@ -121,7 +129,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "PostMate AI Help 🤖\n\n"
         "1. Text ya image + caption bhejo.\n"
         "2. AI LinkedIn post generate karega.\n"
-        "3. Approve, Schedule, Weekly Routine ya Reject choose karo.\n\n"
+        "3. Publish Now, Approve, Schedule, "
+        "Weekly Routine ya Reject choose karo.\n\n"
         "Commands:\n"
         "/routine\n"
         "/myroutine\n"
@@ -232,6 +241,7 @@ async def create_post(
             raise ValueError("AI returned an empty response.")
 
     except Exception:
+
         logger.exception("AI post generation failed")
 
         await update.message.reply_text(
@@ -370,6 +380,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
         except Exception:
+
             logger.exception("Manual scheduling failed")
 
             await update.message.reply_text(
@@ -489,10 +500,54 @@ async def approval_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "image/jpeg"
     )
 
-    # APPROVE
-    if action == "approve":
+    post_text = extract_linkedin_post(pending_post)
 
-        post_text = extract_linkedin_post(pending_post)
+    # PUBLISH NOW
+    if action == "publish_now":
+
+        await query.message.reply_text(
+            "⏳ Buffer ke through LinkedIn par post publish kar raha hoon..."
+        )
+
+        try:
+            result = await asyncio.to_thread(
+                create_linkedin_publish_now,
+                post_text,
+                image_bytes,
+                mime_type
+            )
+
+        except Exception:
+
+            logger.exception("Immediate publishing failed")
+
+            await query.message.reply_text(
+                "❌ Publish request fail ho gayi. "
+                "Pending post safe hai, dobara try kar sakte ho."
+            )
+            return
+
+        if result.get("success"):
+
+            clear_pending_post(context)
+
+            await query.message.reply_text(
+                "🚀 Buffer ne tumhari post immediate publishing ke liye "
+                "accept kar li hai!\n\n"
+                "Text aur image dono submit ho gaye hain.\n"
+                "LinkedIn par publication status Buffer mein check kar sakte ho."
+            )
+
+        else:
+
+            await query.message.reply_text(
+                "❌ Publish request failed:\n"
+                f"{result.get('message')}\n\n"
+                "Tumhari pending post safe hai."
+            )
+
+    # APPROVE / SAVE DRAFT
+    elif action == "approve":
 
         await query.message.reply_text(
             "⏳ Buffer Drafts mein save kar raha hoon..."
@@ -560,8 +615,6 @@ async def approval_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         scheduled_at = next_slot.strftime("%Y-%m-%d %H:%M")
 
-        post_text = extract_linkedin_post(pending_post)
-
         await query.message.reply_text(
             "⏳ Weekly routine ke next slot par schedule kar raha hoon..."
         )
@@ -628,13 +681,9 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 def main():
 
     bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
-
     render_url = os.getenv("RENDER_EXTERNAL_URL")
-
     port = int(os.getenv("PORT", "10000"))
-
     webhook_path = os.getenv("WEBHOOK_PATH")
-
     webhook_secret = os.getenv("WEBHOOK_SECRET")
 
     if not all([
