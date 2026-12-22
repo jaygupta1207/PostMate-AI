@@ -1,0 +1,493 @@
+
+import os
+import asyncio
+import logging
+
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup
+)
+
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    MessageHandler,
+    CallbackQueryHandler,
+    ContextTypes,
+    filters
+)
+
+from telegram.request import HTTPXRequest
+
+from ai_writer import generate_linkedin_post
+
+from linkedin import (
+    create_linkedin_draft,
+    create_linkedin_scheduled_post
+)
+
+from routine import (
+    save_routine,
+    load_routine,
+    delete_routine,
+    get_next_slot,
+    format_next_slot
+)
+
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO
+)
+
+logger = logging.getLogger(__name__)
+
+
+def extract_linkedin_post(text):
+    marker = "LINKEDIN POST:"
+
+    if marker in text:
+        return text.split(marker, 1)[1].strip()
+
+    return text.strip()
+
+
+def clear_pending_post(context):
+    context.user_data.pop("pending_post", None)
+    context.user_data.pop("pending_image", None)
+    context.user_data.pop("pending_mime_type", None)
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Hii! Welcome to PostMate AI 🤖\n\n"
+        "Mujhe apna LinkedIn post idea ya certificate image bhejo.\n\n"
+        "Available commands:\n"
+        "/routine - Weekly routine set/change\n"
+        "/myroutine - Current routine check\n"
+        "/deleteroutine - Weekly routine delete\n"
+        "/help - Help"
+    )
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "PostMate AI Help 🤖\n\n"
+        "1. Text ya image + caption bhejo.\n"
+        "2. AI LinkedIn post generate karega.\n"
+        "3. Approve, Schedule, Weekly Routine ya Reject choose karo.\n\n"
+        "Commands:\n"
+        "/routine\n"
+        "/myroutine\n"
+        "/deleteroutine"
+    )
+
+
+async def routine_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["awaiting_routine"] = True
+    context.user_data["awaiting_schedule"] = False
+
+    await update.message.reply_text(
+        "📅 Apni weekly routine bhejo.\n\n"
+        "Har line mein day aur time likho:\n\n"
+        "Monday 10:00\n"
+        "Wednesday 15:00\n"
+        "Friday 19:00\n\n"
+        "Purani routine automatically replace ho jayegi.\n"
+        "Time format: 24-hour (HH:MM)"
+    )
+
+
+async def myroutine_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    slots = load_routine()
+
+    if not slots:
+        await update.message.reply_text(
+            "Abhi koi weekly routine set nahi hai.\n"
+            "/routine se set kar sakte ho."
+        )
+        return
+
+    message = "📅 Tumhari Weekly Routine:\n\n"
+
+    for slot in slots:
+        message += f"• {slot['day']} - {slot['time']} IST\n"
+
+    message += (
+        "\nNext available slot:\n"
+        f"{format_next_slot()}"
+    )
+
+    await update.message.reply_text(message)
+
+
+async def deleteroutine_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    slots = load_routine()
+
+    if not slots:
+        await update.message.reply_text(
+            "Abhi koi weekly routine set nahi hai."
+        )
+        return
+
+    keyboard = [
+        [
+            InlineKeyboardButton(
+                "✅ Yes, Delete",
+                callback_data="confirm_delete_routine"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "❌ Cancel",
+                callback_data="cancel_delete_routine"
+            )
+        ]
+    ]
+
+    await update.message.reply_text(
+        "⚠️ Kya tum sure ho ki weekly routine delete karni hai?\n\n"
+        "Ye action tumhari saved weekly routine ko delete kar dega.",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+
+async def create_post(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    idea,
+    image_bytes=None,
+    mime_type="image/jpeg"
+):
+    context.user_data["awaiting_routine"] = False
+    context.user_data["awaiting_schedule"] = False
+
+    await update.message.reply_text(
+        "⏳ PostMate AI tumhara LinkedIn post prepare kar raha hai..."
+    )
+
+    result = await asyncio.to_thread(
+        generate_linkedin_post,
+        idea,
+        image_bytes,
+        mime_type
+    )
+
+    context.user_data["pending_post"] = result
+
+    if image_bytes:
+        context.user_data["pending_image"] = image_bytes
+        context.user_data["pending_mime_type"] = mime_type
+    else:
+        context.user_data.pop("pending_image", None)
+        context.user_data.pop("pending_mime_type", None)
+
+    keyboard = [
+        [
+            InlineKeyboardButton("✅ Approve", callback_data="approve"),
+            InlineKeyboardButton("📅 Schedule", callback_data="schedule")
+        ],
+        [
+            InlineKeyboardButton("🔁 Weekly Routine", callback_data="weekly"),
+            InlineKeyboardButton("❌ Reject", callback_data="reject")
+        ]
+    ]
+
+    chunks = [
+        result[i:i + 4000]
+        for i in range(0, len(result), 4000)
+    ]
+
+    for index, chunk in enumerate(chunks):
+        if index == len(chunks) - 1:
+            await update.message.reply_text(
+                chunk,
+                reply_markup=InlineKeyboardMarkup(keyboard)
+            )
+        else:
+            await update.message.reply_text(chunk)
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text.strip()
+
+    if context.user_data.get("awaiting_routine"):
+
+        slots = []
+
+        try:
+            for line in text.splitlines():
+                parts = line.strip().split()
+
+                if len(parts) != 2:
+                    raise ValueError("Invalid format")
+
+                day, time = parts
+
+                slots.append({
+                    "day": day,
+                    "time": time
+                })
+
+            if save_routine(slots):
+                context.user_data["awaiting_routine"] = False
+
+                message = "✅ Weekly routine successfully save ho gayi!\n\n"
+
+                for slot in load_routine():
+                    message += f"• {slot['day']} - {slot['time']} IST\n"
+
+                message += (
+                    "\nAb post generate karke Weekly Routine button "
+                    "se next available slot par schedule kar sakte ho."
+                )
+
+                await update.message.reply_text(message)
+
+            else:
+                await update.message.reply_text(
+                    "Routine save nahi hui. Format check karke dobara bhejo."
+                )
+
+        except Exception:
+            await update.message.reply_text(
+                "❌ Format galat hai.\n\n"
+                "Example:\n"
+                "Monday 10:00\n"
+                "Wednesday 15:00\n"
+                "Friday 19:00"
+            )
+
+        return
+
+    if context.user_data.get("awaiting_schedule"):
+
+        pending_post = context.user_data.get("pending_post")
+
+        if not pending_post:
+            context.user_data["awaiting_schedule"] = False
+            await update.message.reply_text(
+                "Koi pending post nahi hai. Pehle post generate karo."
+            )
+            return
+
+        post_text = extract_linkedin_post(pending_post)
+        image_bytes = context.user_data.get("pending_image")
+        mime_type = context.user_data.get(
+            "pending_mime_type",
+            "image/jpeg"
+        )
+
+        result = await asyncio.to_thread(
+            create_linkedin_scheduled_post,
+            post_text,
+            text,
+            image_bytes,
+            mime_type
+        )
+
+        if result.get("success"):
+            context.user_data["awaiting_schedule"] = False
+            clear_pending_post(context)
+
+            await update.message.reply_text(
+                "✅ Post successfully scheduled!\n\n"
+                f"Date & Time: {text} IST\n"
+                "Text aur image Buffer mein schedule ho gaye hain."
+            )
+        else:
+            await update.message.reply_text(
+                "❌ Scheduling failed:\n"
+                f"{result.get('message')}\n\n"
+                "Dobara date/time bhejo."
+            )
+
+        return
+
+    await create_post(update, context, text)
+
+
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message.caption:
+        await update.message.reply_text(
+            "Image ke saath ek short description bhi bhejo."
+        )
+        return
+
+    photo = update.message.photo[-1]
+    telegram_file = await context.bot.get_file(photo.file_id)
+
+    image_bytes = bytes(
+        await telegram_file.download_as_bytearray()
+    )
+
+    await create_post(
+        update,
+        context,
+        update.message.caption,
+        image_bytes,
+        "image/jpeg"
+    )
+
+
+async def approval_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    action = query.data
+
+    # Routine delete confirmation
+    if action == "confirm_delete_routine":
+
+        deleted = delete_routine()
+
+        if deleted:
+            await query.edit_message_text(
+                "🗑️ Weekly routine successfully delete ho gayi."
+            )
+        else:
+            await query.edit_message_text(
+                "Koi saved weekly routine nahi mili."
+            )
+
+        return
+
+    # Routine delete cancellation
+    if action == "cancel_delete_routine":
+        await query.edit_message_text(
+            "❌ Delete cancel kar diya gaya.\n"
+            "Tumhari weekly routine safe hai."
+        )
+        return
+
+    pending_post = context.user_data.get("pending_post")
+
+    if not pending_post:
+        await query.message.reply_text(
+            "Koi pending post nahi hai. Pehle post generate karo."
+        )
+        return
+
+    image_bytes = context.user_data.get("pending_image")
+    mime_type = context.user_data.get(
+        "pending_mime_type",
+        "image/jpeg"
+    )
+
+    if action == "approve":
+
+        post_text = extract_linkedin_post(pending_post)
+
+        result = await asyncio.to_thread(
+            create_linkedin_draft,
+            post_text,
+            image_bytes,
+            mime_type
+        )
+
+        if result.get("success"):
+            clear_pending_post(context)
+
+            await query.message.reply_text(
+                "✅ Post approved!\n\n"
+                "Text aur image Buffer ke Drafts mein save ho gaye hain.\n"
+                "Abhi LinkedIn par publish nahi hui hai."
+            )
+        else:
+            await query.message.reply_text(
+                "❌ Buffer error:\n"
+                f"{result.get('message')}"
+            )
+
+    elif action == "schedule":
+        context.user_data["awaiting_schedule"] = True
+        context.user_data["awaiting_routine"] = False
+
+        await query.message.reply_text(
+            "📅 Post schedule karne ke liye date aur time bhejo.\n\n"
+            "Format:\n"
+            "2026-12-24 10:00\n\n"
+            "Time IST mein dena."
+        )
+
+    elif action == "weekly":
+
+        next_slot = get_next_slot()
+
+        if next_slot is None:
+            await query.message.reply_text(
+                "❌ Weekly routine set nahi hai.\n"
+                "Pehle /routine command se routine set karo."
+            )
+            return
+
+        scheduled_at = next_slot.strftime("%Y-%m-%d %H:%M")
+
+        post_text = extract_linkedin_post(pending_post)
+
+        result = await asyncio.to_thread(
+            create_linkedin_scheduled_post,
+            post_text,
+            scheduled_at,
+            image_bytes,
+            mime_type
+        )
+
+        if result.get("success"):
+            clear_pending_post(context)
+
+            await query.message.reply_text(
+                "✅ Post successfully scheduled!\n\n"
+                f"Next available slot: {scheduled_at} IST\n\n"
+                "Text aur image Buffer mein schedule ho gaye hain."
+            )
+        else:
+            await query.message.reply_text(
+                "❌ Scheduling failed:\n"
+                f"{result.get('message')}"
+            )
+
+    elif action == "reject":
+        clear_pending_post(context)
+        context.user_data["awaiting_schedule"] = False
+
+        await query.message.reply_text(
+            "❌ Post rejected. Pending post aur image delete kar diye gaye."
+        )
+
+
+def main():
+    request = HTTPXRequest(
+        connection_pool_size=20,
+        connect_timeout=30,
+        read_timeout=30,
+        write_timeout=30
+    )
+
+    app = (
+        Application.builder()
+        .token(os.getenv("TELEGRAM_BOT_TOKEN"))
+        .request(request)
+        .build()
+    )
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("routine", routine_command))
+    app.add_handler(CommandHandler("myroutine", myroutine_command))
+    app.add_handler(CommandHandler("deleteroutine", deleteroutine_command))
+
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    app.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
+    )
+
+    app.add_handler(CallbackQueryHandler(approval_handler))
+
+    print("PostMate AI is running...")
+
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()

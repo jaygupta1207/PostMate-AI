@@ -1,0 +1,7 @@
+venv/
+.env
+__pycache__/
+*.pyc
+routine.json
+test_buffer.py
+test_linkedin.py
